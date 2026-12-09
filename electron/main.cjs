@@ -279,7 +279,7 @@ async function prefetchImages(win) {
 
   const report = () => {
     if (win.isDestroyed()) return;
-    win.setProgressBar(done / total);
+    // El avance se muestra solo en el título de la ventana (nada en la barra de tareas).
     if (done % 10 === 0 || done === total) {
       win.setTitle(`NSO Icon Creator - descargando imágenes ${done}/${total}`);
     }
@@ -309,7 +309,6 @@ async function prefetchImages(win) {
   await Promise.all(Array.from({ length: DOWNLOAD_CONCURRENCY }, worker));
 
   if (!win.isDestroyed()) {
-    win.setProgressBar(-1);
     win.setTitle('NSO Icon Creator');
   }
 }
@@ -317,6 +316,199 @@ async function prefetchImages(win) {
 // ---------------------------------------------------------------------------
 // Ventana
 // ---------------------------------------------------------------------------
+// Selector de formato al exportar: la web descarga un PNG; aquí se pregunta si
+// guardarlo como JPG (predeterminado, con fondo blanco) o como PNG (transparente).
+// Esta función se ejecuta DENTRO de la página, así que no puede usar nada del resto del archivo.
+// <<EXPORT_PATCH_START>>
+function installExportPatch() {
+  if (window.__nsoExportPatch) return;
+  window.__nsoExportPatch = true;
+
+  const nativeClick = HTMLAnchorElement.prototype.click;
+  let busy = false;
+  let modalKeyHandler = null;
+
+  // El mando de la web envía teclas con window.dispatchEvent(...): mientras el selector
+  // está abierto se desvían al selector para que la web no las reciba.
+  const nativeDispatch = window.dispatchEvent;
+  window.dispatchEvent = function (event) {
+    if (modalKeyHandler && event instanceof KeyboardEvent) {
+      modalKeyHandler(event);
+      return true;
+    }
+    return nativeDispatch.call(this, event);
+  };
+
+  function saveBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    nativeClick.call(a);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  // JPG no admite transparencia: se pinta sobre fondo blanco.
+  async function toJpeg(pngBlob) {
+    const bitmap = await createImageBitmap(pngBlob);
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0);
+    if (bitmap.close) bitmap.close();
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('jpeg'))), 'image/jpeg', 0.95);
+    });
+  }
+
+  function askFormat() {
+    return new Promise((resolve) => {
+      const options = [
+        { id: 'jpg', title: 'JPG', note: 'Fondo blanco · predeterminado' },
+        { id: 'png', title: 'PNG', note: 'Fondo transparente' },
+      ];
+      let index = 0;
+      let finished = false;
+
+      const overlay = document.createElement('div');
+      overlay.id = 'nso-export-modal';
+      overlay.setAttribute('role', 'dialog');
+      overlay.setAttribute('aria-modal', 'true');
+      overlay.style.cssText =
+        'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;' +
+        'justify-content:center;background:rgba(0,0,0,.72);' +
+        'font-family:system-ui,"Segoe UI",Roboto,sans-serif;';
+
+      const card = document.createElement('div');
+      card.style.cssText =
+        'width:min(92vw,420px);box-sizing:border-box;padding:24px;border-radius:14px;' +
+        'background:#1e1e1e;color:#fff;border:1px solid #3a3a3a;' +
+        'box-shadow:0 18px 60px rgba(0,0,0,.6);';
+
+      const heading = document.createElement('div');
+      heading.textContent = 'Guardar icono como';
+      heading.style.cssText = 'font-size:20px;font-weight:600;margin-bottom:16px;';
+
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;gap:12px;';
+
+      const hint = document.createElement('div');
+      hint.textContent = 'Enter: aceptar · ← →: cambiar · Esc: cancelar';
+      hint.style.cssText = 'margin-top:14px;font-size:12px;color:#9a9a9a;text-align:center;';
+
+      function select(i) {
+        index = i;
+        buttons.forEach((b, n) => {
+          const on = n === i;
+          b.style.borderColor = on ? '#2ee6ff' : '#444';
+          b.style.background = on ? '#16343a' : '#2b2b2b';
+        });
+        buttons[i].focus({ preventScroll: true });
+      }
+
+      function finish(result) {
+        if (finished) return;
+        finished = true;
+        modalKeyHandler = null;
+        window.removeEventListener('keydown', onKey, true);
+        window.removeEventListener('keyup', onKey, true);
+        window.removeEventListener('keypress', onKey, true);
+        overlay.remove();
+        resolve(result);
+      }
+
+      // Se captura el teclado (y el mando, que envía teclas simuladas) para que la web
+      // no reaccione mientras el selector está abierto.
+      function onKey(e) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (e.type !== 'keydown' || e.repeat) return;
+        const k = String(e.key).toLowerCase();
+        if (k === 'escape' || k === 'backspace') finish(null);
+        else if (k === 'enter' || k === ' ') finish(options[index].id);
+        else if (k === 'j') finish('jpg');
+        else if (k === 'p') finish('png');
+        else if (k === 'arrowleft' || k === 'arrowup' || k === 'a' || k === 'w') select(0);
+        else if (k === 'arrowright' || k === 'arrowdown' || k === 'd' || k === 's') select(1);
+        else if (k === 'tab') select(1 - index);
+      }
+
+      const buttons = options.map((opt, i) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.style.cssText =
+          'flex:1;padding:14px 10px;border-radius:10px;border:2px solid #444;background:#2b2b2b;' +
+          'color:#fff;cursor:pointer;text-align:center;outline:none;font-family:inherit;';
+        const t = document.createElement('div');
+        t.textContent = opt.title;
+        t.style.cssText = 'font-size:24px;font-weight:700;';
+        const n = document.createElement('div');
+        n.textContent = opt.note;
+        n.style.cssText = 'font-size:12px;color:#a8a8a8;margin-top:4px;';
+        b.append(t, n);
+        b.addEventListener('mouseenter', () => select(i));
+        b.addEventListener('click', (e) => {
+          e.stopPropagation();
+          finish(opt.id);
+        });
+        return b;
+      });
+
+      overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) finish(null);
+      });
+
+      buttons.forEach((b) => row.appendChild(b));
+      card.append(heading, row, hint);
+      overlay.appendChild(card);
+      document.body.appendChild(overlay);
+      window.addEventListener('keydown', onKey, true);
+      window.addEventListener('keyup', onKey, true);
+      window.addEventListener('keypress', onKey, true);
+      modalKeyHandler = onKey;
+      select(0);
+    });
+  }
+
+  // La web descarga con un <a download href="blob:..."> y a.click(): se intercepta solo si es un PNG.
+  HTMLAnchorElement.prototype.click = function () {
+    const anchor = this;
+    if (!anchor.download || !String(anchor.href).startsWith('blob:')) {
+      return nativeClick.call(anchor);
+    }
+    if (busy) return;
+    busy = true;
+    (async () => {
+      let png = null;
+      try {
+        const blob = await (await fetch(anchor.href)).blob();
+        if (blob.type === 'image/png') png = blob;
+      } catch (e) {
+        png = null;
+      }
+      if (!png) {
+        busy = false;
+        nativeClick.call(anchor);
+        return;
+      }
+      const base = (anchor.download || 'nso-icon.png').replace(/\.[^./\\]+$/, '') || 'nso-icon';
+      try {
+        const choice = await askFormat();
+        if (choice === 'png') saveBlob(png, `${base}.png`);
+        else if (choice === 'jpg') saveBlob(await toJpeg(png), `${base}.jpg`);
+      } catch (e) {
+        saveBlob(png, `${base}.png`); // si algo falla, se guarda el PNG original
+      } finally {
+        busy = false;
+      }
+    })();
+  };
+}
+// <<EXPORT_PATCH_END>>
+
 function isInternal(url) {
   return url.startsWith(SITE_URL) || url.startsWith('app://');
 }
@@ -340,6 +532,11 @@ function createWindow(startUrl) {
 
   // El título de la ventana se queda fijo (la web trae uno muy largo).
   win.on('page-title-updated', (event) => event.preventDefault());
+
+  // Instala el selector JPG/PNG en cada carga de página.
+  win.webContents.on('dom-ready', () => {
+    win.webContents.executeJavaScript(`(${installExportPatch.toString()})()`).catch(() => {});
+  });
 
   // F11: pantalla completa. F12: herramientas de desarrollo (para depurar).
   win.webContents.on('before-input-event', (event, input) => {
